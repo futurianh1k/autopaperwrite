@@ -1,0 +1,543 @@
+{
+  "name": "Paper Search Automation (OpenAlex + Semantic Scholar)",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "논문 검색 자동화 (Paper Search)",
+        "formDescription": "연구 주제와 키워드를 입력하면 OpenAlex + Semantic Scholar를 검색하여 상위 30개 논문을 메일로 보냅니다.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Research Topic",
+              "placeholder": "e.g. retrieval augmented generation for clinical QA",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Keywords",
+              "placeholder": "comma separated, e.g. RAG, clinical, hallucination",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Email",
+              "fieldType": "email",
+              "placeholder": "you@example.com",
+              "requiredField": false
+            },
+            {
+              "fieldLabel": "Max Results",
+              "fieldType": "number",
+              "placeholder": "30",
+              "requiredField": false
+            }
+          ]
+        },
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "form-trigger",
+      "name": "Form Trigger",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [
+        -1120,
+        380
+      ],
+      "webhookId": "paper-search-form"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Read the form submission and build a normalized query object.\nconst input = $input.first().json;\n\nconst topic = String(input['Research Topic'] || input.topic || '').trim();\nconst rawKeywords = String(input['Keywords'] || input.keywords || '');\nconst keywords = rawKeywords\n  .split(/[,\\n;]+/)\n  .map((k) => k.trim())\n  .filter(Boolean);\nconst email = String(input['Email'] || input.email || '').trim();\n\nlet maxResults = parseInt(input['Max Results'] || input.maxResults || '30', 10);\nif (isNaN(maxResults) || maxResults <= 0) maxResults = 30;\nif (maxResults > 50) maxResults = 50; // hard cap\n\nconst query = [topic, ...keywords].filter(Boolean).join(' ').trim();\n\nif (!query) {\n  throw new Error('No research topic or keywords were provided.');\n}\n\nreturn [\n  {\n    json: {\n      topic,\n      keywords,\n      email,\n      maxResults,\n      query,\n      perSource: 50, // results requested from each API\n    },\n  },\n];\n"
+      },
+      "id": "prepare-query",
+      "name": "Prepare Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -900,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.openalex.org/works",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "search",
+              "value": "={{ $json.query }}"
+            },
+            {
+              "name": "per-page",
+              "value": "={{ $json.perSource }}"
+            },
+            {
+              "name": "mailto",
+              "value": "REPLACE_WITH_YOUR_EMAIL@example.com"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "http-openalex",
+      "name": "OpenAlex Search",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -680,
+        260
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "url": "https://api.semanticscholar.org/graph/v1/paper/search",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "query",
+              "value": "={{ $json.query }}"
+            },
+            {
+              "name": "limit",
+              "value": "={{ $json.perSource }}"
+            },
+            {
+              "name": "fields",
+              "value": "title,abstract,year,citationCount,externalIds,authors,url,venue,publicationDate"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "http-semantic",
+      "name": "Semantic Scholar Search",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -680,
+        500
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize the OpenAlex response to the common schema.\n// Tolerant of failures: if the HTTP node errored (onError: continue), the\n// body may not contain `results` -> we simply emit nothing.\nconst res = $input.first() ? $input.first().json : {};\nconst results = res && Array.isArray(res.results) ? res.results : [];\nconst out = [];\n\nfor (const w of results) {\n  const doi = w.doi\n    ? String(w.doi).replace(/^https?:\\/\\/(dx\\.)?doi\\.org\\//i, '').toLowerCase()\n    : '';\n\n  const authors = (w.authorships || [])\n    .map((a) => a && a.author && a.author.display_name)\n    .filter(Boolean);\n\n  // OpenAlex ships abstracts as an inverted index; reconstruct plain text.\n  let abstract = '';\n  if (w.abstract_inverted_index && typeof w.abstract_inverted_index === 'object') {\n    const arr = [];\n    for (const [word, positions] of Object.entries(w.abstract_inverted_index)) {\n      for (const p of positions) arr[p] = word;\n    }\n    abstract = arr.filter((x) => x !== undefined).join(' ');\n  }\n\n  const venue =\n    (w.primary_location &&\n      w.primary_location.source &&\n      w.primary_location.source.display_name) ||\n    '';\n\n  out.push({\n    json: {\n      source: 'OpenAlex',\n      id: w.id || (doi ? 'doi:' + doi : w.display_name || ''),\n      doi,\n      title: w.display_name || '',\n      abstract,\n      year: w.publication_year || null,\n      citationCount: w.cited_by_count || 0,\n      authors,\n      venue,\n      url: doi ? 'https://doi.org/' + doi : w.id || '',\n    },\n  });\n}\n\nreturn out;\n"
+      },
+      "id": "norm-openalex",
+      "name": "Normalize OpenAlex",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -460,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize the Semantic Scholar response to the common schema.\nconst res = $input.first() ? $input.first().json : {};\nconst results = res && Array.isArray(res.data) ? res.data : [];\nconst out = [];\n\nfor (const p of results) {\n  const doi =\n    p.externalIds && p.externalIds.DOI\n      ? String(p.externalIds.DOI).toLowerCase()\n      : '';\n\n  out.push({\n    json: {\n      source: 'SemanticScholar',\n      id: p.paperId || (doi ? 'doi:' + doi : p.title || ''),\n      doi,\n      title: p.title || '',\n      abstract: p.abstract || '',\n      year: p.year || null,\n      citationCount: p.citationCount || 0,\n      authors: (p.authors || []).map((a) => a.name).filter(Boolean),\n      venue: p.venue || '',\n      url: p.url || (doi ? 'https://doi.org/' + doi : ''),\n    },\n  });\n}\n\nreturn out;\n"
+      },
+      "id": "norm-semantic",
+      "name": "Normalize Semantic Scholar",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -460,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "append",
+        "numberInputs": 2
+      },
+      "id": "merge-sources",
+      "name": "Merge Sources",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        -240,
+        380
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Deduplicate (DOI first, then normalized title) and compute a base score.\nconst meta = $('Prepare Query').first().json;\nconst keywords = (meta.keywords || []).map((k) => k.toLowerCase()).filter(Boolean);\n\nconst items = $input.all().map((i) => i.json).filter((p) => p && p.title);\n\nfunction normTitle(t) {\n  return String(t || '')\n    .toLowerCase()\n    .replace(/[^a-z0-9]+/g, ' ')\n    .trim();\n}\n\n// ---- Deduplicate --------------------------------------------------------\nconst seen = new Map();\nfor (const p of items) {\n  const key = p.doi ? 'doi:' + p.doi : 'title:' + normTitle(p.title);\n  if (!key || key === 'title:') continue;\n\n  const existing = seen.get(key);\n  if (!existing) {\n    seen.set(key, { ...p, sources: [p.source] });\n    continue;\n  }\n  // Merge duplicates: keep richest data.\n  existing.citationCount = Math.max(existing.citationCount || 0, p.citationCount || 0);\n  if (!existing.abstract && p.abstract) existing.abstract = p.abstract;\n  if (!existing.venue && p.venue) existing.venue = p.venue;\n  if ((!existing.authors || !existing.authors.length) && p.authors) existing.authors = p.authors;\n  if (!existing.sources.includes(p.source)) existing.sources.push(p.source);\n  seen.set(key, existing);\n}\n\nconst deduped = Array.from(seen.values());\n\n// ---- Base score ---------------------------------------------------------\nconst currentYear = new Date().getFullYear();\nconst maxCites = Math.max(1, ...deduped.map((p) => p.citationCount || 0));\n\nfor (const p of deduped) {\n  // Citations: log-scaled 0..1 to avoid a few mega-cited papers dominating.\n  const cite = Math.log10((p.citationCount || 0) + 1) / Math.log10(maxCites + 1);\n\n  // Recency: linear decay over 15 years.\n  const year = p.year || currentYear - 20;\n  const age = Math.max(0, currentYear - year);\n  const recency = Math.max(0, 1 - age / 15);\n\n  // Keyword match: fraction of keywords present in title+abstract.\n  const hay = (p.title + ' ' + (p.abstract || '')).toLowerCase();\n  let hits = 0;\n  for (const k of keywords) if (k && hay.includes(k)) hits++;\n  const kw = keywords.length ? hits / keywords.length : 0;\n\n  p.baseScore = Math.round((0.45 * cite + 0.25 * recency + 0.30 * kw) * 100);\n  p.keywordMatches = hits;\n}\n\ndeduped.sort((a, b) => b.baseScore - a.baseScore);\n\n// Cap the candidate set sent to the LLM to bound cost/latency.\nconst candidates = deduped.slice(0, 60);\n\nreturn [\n  {\n    json: {\n      topic: meta.topic,\n      keywords: meta.keywords,\n      email: meta.email,\n      maxResults: meta.maxResults,\n      totalFound: items.length,\n      dedupedCount: deduped.length,\n      candidateCount: candidates.length,\n      candidates,\n    },\n  },\n];\n"
+      },
+      "id": "dedup-score",
+      "name": "Dedup & Score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -20,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: 'claude-haiku-4-5-20251001',\n  max_tokens: 4096,\n  system: 'You are a meticulous research librarian. You are given a research topic, keywords, and a JSON array of REAL papers, each with a unique id, title and abstract. Score each paper for relevance to the topic from 0 to 100. CRITICAL RULES: (1) Use only the exact ids provided. (2) NEVER invent, fabricate, guess, or add papers, ids, titles, or DOIs that are not in the input. (3) Do not modify any titles. (4) If an abstract is missing, judge from the title only. (5) Return ONLY a compact JSON array of objects {\\\"id\\\": string, \\\"relevance\\\": number, \\\"reason\\\": string}. No prose, no markdown, no code fences.',\n  messages: [{ role: 'user', content: 'Research topic: ' + $json.topic + '\\nKeywords: ' + ($json.keywords || []).join(', ') + '\\nPapers:\\n' + JSON.stringify(($json.candidates || []).map(c => ({ id: c.id, title: c.title, year: c.year, abstract: String(c.abstract || '').slice(0, 600) }))) }]\n}) }}",
+        "options": {}
+      },
+      "id": "http-llm",
+      "name": "LLM Relevance",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        200,
+        380
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge the LLM relevance scores back onto the REAL candidates.\n// Anti-hallucination guarantee: we never trust the LLM to produce papers.\n// It may only score ids that we sent; any invented id is discarded, and\n// paper metadata always comes from `candidates`, never from the LLM.\nconst base = $('Dedup & Score').first().json;\nconst candidates = base.candidates || [];\nconst validIds = new Set(candidates.map((c) => String(c.id)));\n\nlet llm = {};\nlet llmError = null;\ntry {\n  const resp = $input.first() ? $input.first().json : {};\n  let text = '';\n  if (resp && resp.content && resp.content[0] && resp.content[0].text) {\n    text = resp.content[0].text; // Anthropic Messages API\n  } else if (resp && resp.choices && resp.choices[0] && resp.choices[0].message) {\n    text = resp.choices[0].message.content; // OpenAI-compatible fallback\n  } else if (typeof resp === 'string') {\n    text = resp;\n  }\n\n  const match = text.match(/\\[[\\s\\S]*\\]/);\n  const arr = JSON.parse(match ? match[0] : text);\n\n  for (const s of arr) {\n    const id = String(s.id);\n    if (validIds.has(id)) {\n      // Drop any id the LLM invented (not in our candidate set).\n      const rel = Math.max(0, Math.min(100, Number(s.relevance) || 0));\n      llm[id] = { relevance: rel, reason: String(s.reason || '').slice(0, 300) };\n    }\n  }\n} catch (e) {\n  llmError = String(e && e.message ? e.message : e);\n  llm = {};\n}\n\nconst llmAvailable = Object.keys(llm).length > 0;\n\nconst ranked = candidates.map((c) => {\n  const l = llm[String(c.id)];\n  const relevance = l ? l.relevance : c.baseScore; // fallback to base score\n  const finalScore = llmAvailable\n    ? Math.round(0.6 * relevance + 0.4 * c.baseScore)\n    : c.baseScore;\n  return {\n    ...c,\n    llmRelevance: l ? l.relevance : null,\n    llmReason: l ? l.reason : '',\n    llmUsed: !!l,\n    finalScore,\n  };\n});\n\nranked.sort((a, b) => b.finalScore - a.finalScore);\n\nconst runAt = new Date().toISOString();\nconst top = ranked.slice(0, base.maxResults || 30).map((p, i) => ({\n  rank: i + 1,\n  title: p.title,\n  authors: (p.authors || []).join(', '),\n  year: p.year,\n  citationCount: p.citationCount,\n  venue: p.venue,\n  doi: p.doi,\n  url: p.url,\n  sources: (p.sources || [p.source]).join(', '),\n  keywordMatches: p.keywordMatches,\n  baseScore: p.baseScore,\n  llmRelevance: p.llmRelevance,\n  finalScore: p.finalScore,\n  reason: p.llmReason,\n}));\n\n// Single aggregate item so the email branch always runs (even with 0 papers).\nreturn [\n  {\n    json: {\n      topic: base.topic,\n      email: base.email,\n      runAt,\n      count: top.length,\n      totalFound: base.totalFound,\n      dedupedCount: base.dedupedCount,\n      llmUsed: llmAvailable,\n      llmError,\n      papers: top,\n    },\n  },\n];\n"
+      },
+      "id": "apply-rank",
+      "name": "Apply & Rank",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        420,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fan the aggregate item back out to one row per paper for Google Sheets.\nconst agg = $json;\nconst papers = agg.papers || [];\nif (!papers.length) return []; // nothing to append; Sheets node is skipped\n\nreturn papers.map((p) => ({\n  json: {\n    runAt: agg.runAt,\n    topic: agg.topic,\n    rank: p.rank,\n    title: p.title,\n    authors: p.authors,\n    year: p.year,\n    venue: p.venue,\n    citationCount: p.citationCount,\n    doi: p.doi,\n    url: p.url,\n    sources: p.sources,\n    keywordMatches: p.keywordMatches,\n    baseScore: p.baseScore,\n    llmRelevance: p.llmRelevance,\n    finalScore: p.finalScore,\n    reason: p.reason,\n  },\n}));\n"
+      },
+      "id": "explode-sheets",
+      "name": "Explode for Sheets",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        640,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Papers",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": []
+        },
+        "options": {}
+      },
+      "id": "google-sheets",
+      "name": "Save to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        860,
+        240
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build the HTML result email from the aggregate item.\n// Reads from 'Apply & Rank' directly so it runs even when 0 papers matched.\nconst DEFAULT_EMAIL = 'REPLACE_WITH_DEFAULT_EMAIL@example.com'; // fallback recipient\n\nconst agg = $('Apply & Rank').first().json;\nconst papers = agg.papers || [];\nconst topic = agg.topic || '(unknown topic)';\nconst to = agg.email || DEFAULT_EMAIL;\nconst runAt = agg.runAt || new Date().toISOString();\n\nfunction esc(s) {\n  return String(s == null ? '' : s)\n    .replace(/&/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;')\n    .replace(/\"/g, '&quot;');\n}\n\nlet body;\nif (!papers.length) {\n  body =\n    '<p style=\"color:#b00020;\">No papers matched this query. ' +\n    'Try broadening the topic or keywords.</p>';\n} else {\n  let rows = '';\n  for (const p of papers) {\n    const titleCell = p.url\n      ? '<a href=\"' + esc(p.url) + '\" style=\"color:#1a56db;text-decoration:none;\">' + esc(p.title) + '</a>'\n      : esc(p.title);\n    rows +=\n      '<tr>' +\n      '<td style=\"padding:8px;border-bottom:1px solid #eee;text-align:center;\">' + esc(p.rank) + '</td>' +\n      '<td style=\"padding:8px;border-bottom:1px solid #eee;\">' + titleCell +\n      '<div style=\"color:#666;font-size:12px;margin-top:2px;\">' + esc(p.authors) +\n      (p.year ? ' &middot; ' + esc(p.year) : '') +\n      (p.venue ? ' &middot; ' + esc(p.venue) : '') + '</div>' +\n      (p.reason ? '<div style=\"color:#888;font-size:12px;margin-top:2px;font-style:italic;\">' + esc(p.reason) + '</div>' : '') +\n      '</td>' +\n      '<td style=\"padding:8px;border-bottom:1px solid #eee;text-align:center;\">' + esc(p.citationCount) + '</td>' +\n      '<td style=\"padding:8px;border-bottom:1px solid #eee;text-align:center;\">' +\n      esc(p.llmRelevance == null ? '-' : p.llmRelevance) + '</td>' +\n      '<td style=\"padding:8px;border-bottom:1px solid #eee;text-align:center;font-weight:600;\">' + esc(p.finalScore) + '</td>' +\n      '</tr>';\n  }\n  body =\n    '<table style=\"border-collapse:collapse;width:100%;font-size:14px;\">' +\n    '<thead><tr style=\"background:#f5f7fa;text-align:left;\">' +\n    '<th style=\"padding:8px;\">#</th>' +\n    '<th style=\"padding:8px;\">Paper</th>' +\n    '<th style=\"padding:8px;\">Cites</th>' +\n    '<th style=\"padding:8px;\">LLM</th>' +\n    '<th style=\"padding:8px;\">Score</th>' +\n    '</tr></thead><tbody>' + rows + '</tbody></table>';\n}\n\nconst llmNote = agg.llmUsed\n  ? 'LLM relevance scoring: enabled'\n  : 'LLM relevance scoring: unavailable (fell back to base score)';\n\nconst html =\n  '<div style=\"font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;max-width:820px;margin:0 auto;color:#222;\">' +\n  '<h2 style=\"margin:0 0 4px;\">\\u{1F4DA} Paper search results</h2>' +\n  '<p style=\"color:#555;margin:0 0 16px;\">Topic: <strong>' + esc(topic) + '</strong> &middot; ' +\n  esc(papers.length) + ' papers &middot; ' + esc(runAt) + '</p>' +\n  body +\n  '<p style=\"color:#999;font-size:12px;margin-top:16px;\">' +\n  esc(agg.totalFound || 0) + ' raw results, ' + esc(agg.dedupedCount || 0) + ' after dedup. ' +\n  llmNote + '. Generated by the autopaperwrite n8n workflow.</p>' +\n  '</div>';\n\nconst subject = '[Paper Search] ' + topic + ' — ' + papers.length + ' results';\n\nreturn [{ json: { to, subject, html, count: papers.length, topic } }];\n"
+      },
+      "id": "build-email",
+      "name": "Build HTML Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        640,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "REPLACE_WITH_FROM_ADDRESS@example.com",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "html",
+        "html": "={{ $json.html }}",
+        "options": {}
+      },
+      "id": "send-email",
+      "name": "Send Result Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        860,
+        520
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "error-trigger",
+      "name": "On Error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        420,
+        780
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build a plaintext/HTML failure notice for the Error Trigger branch.\nconst ADMIN_EMAIL = 'REPLACE_WITH_ADMIN_EMAIL@example.com'; // ops recipient\n\nconst data = $json || {};\nconst wf = (data.workflow && data.workflow.name) || 'Paper Search';\nconst exec = data.execution || {};\nconst err = (exec.error && (exec.error.message || exec.error.description)) || 'Unknown error';\nconst node = (exec.lastNodeExecuted) || 'unknown node';\nconst url = exec.url || '';\n\nfunction esc(s) {\n  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n}\n\nconst html =\n  '<div style=\"font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#222;\">' +\n  '<h2 style=\"color:#b00020;margin:0 0 8px;\">⚠️ Paper search workflow failed</h2>' +\n  '<p><strong>Workflow:</strong> ' + esc(wf) + '</p>' +\n  '<p><strong>Failed node:</strong> ' + esc(node) + '</p>' +\n  '<p><strong>Error:</strong> ' + esc(err) + '</p>' +\n  (url ? '<p><a href=\"' + esc(url) + '\">Open execution in n8n</a></p>' : '') +\n  '<p style=\"color:#999;font-size:12px;\">Automatic notification from the autopaperwrite error handler.</p>' +\n  '</div>';\n\nreturn [\n  {\n    json: {\n      to: ADMIN_EMAIL,\n      subject: '[Paper Search] FAILED: ' + node,\n      html,\n    },\n  },\n];\n"
+      },
+      "id": "build-failure",
+      "name": "Build Failure Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        640,
+        780
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "REPLACE_WITH_FROM_ADDRESS@example.com",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "html",
+        "html": "={{ $json.html }}",
+        "options": {}
+      },
+      "id": "send-failure-email",
+      "name": "Send Failure Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        860,
+        780
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 📖 Paper Search Workflow\n\n**Before running, replace every `REPLACE_WITH_...` placeholder** and attach credentials:\n\n1. **OpenAlex Search** → set your email in the `mailto` query param (polite pool).\n2. **LLM Relevance** → attach an *HTTP Header Auth* credential: name `x-api-key`, value = your Anthropic API key.\n3. **Save to Google Sheets** → attach Google Sheets OAuth2 credential + set the Sheet ID / tab name (`Papers`).\n4. **Send Result / Failure Email** → attach SMTP credential, set `fromEmail` and the default/admin recipients in the two email Code nodes.\n\nFallbacks: either search API failing does not stop the run; if the LLM fails, ranking falls back to the base score; any hard failure emails the admin via the *On Error* branch. See SETUP.md.",
+        "height": 360,
+        "width": 460,
+        "color": 4
+      },
+      "id": "sticky-setup",
+      "name": "Setup Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1120,
+        -60
+      ]
+    }
+  ],
+  "connections": {
+    "Form Trigger": {
+      "main": [
+        [
+          {
+            "node": "Prepare Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Query": {
+      "main": [
+        [
+          {
+            "node": "OpenAlex Search",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Semantic Scholar Search",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAlex Search": {
+      "main": [
+        [
+          {
+            "node": "Normalize OpenAlex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Semantic Scholar Search": {
+      "main": [
+        [
+          {
+            "node": "Normalize Semantic Scholar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize OpenAlex": {
+      "main": [
+        [
+          {
+            "node": "Merge Sources",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Semantic Scholar": {
+      "main": [
+        [
+          {
+            "node": "Merge Sources",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Sources": {
+      "main": [
+        [
+          {
+            "node": "Dedup & Score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dedup & Score": {
+      "main": [
+        [
+          {
+            "node": "LLM Relevance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM Relevance": {
+      "main": [
+        [
+          {
+            "node": "Apply & Rank",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply & Rank": {
+      "main": [
+        [
+          {
+            "node": "Explode for Sheets",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Build HTML Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Explode for Sheets": {
+      "main": [
+        [
+          {
+            "node": "Save to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build HTML Email": {
+      "main": [
+        [
+          {
+            "node": "Send Result Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "On Error": {
+      "main": [
+        [
+          {
+            "node": "Build Failure Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Failure Email": {
+      "main": [
+        [
+          {
+            "node": "Send Failure Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": []
+}
